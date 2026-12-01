@@ -1,0 +1,21 @@
+name: CI
+
+# Runs on every pull request. The job is called `test` because the Dependabot
+# merge sweep (.github/workflows/dependabot.yml) requires a passing `test` before
+# it merges a patch/minor update (~/projects/k8s/SECURITY.md).
+# A smoke test, as there are no unit tests yet: the image builds and both
+# entry points import. It catches the common ways a dependency update breaks
+# things (a failed install, a removed or renamed API at import time).
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t isfdb-adapter-test .
+      - name: Import the adapter and the refresh job
+        run: docker run --rm -e MARIADB_ROOT_PASSWORD=smoke-test isfdb-adapter-test python -c "import adapter, refresh; print('ok')"
