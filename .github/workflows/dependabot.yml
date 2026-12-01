@@ -45,7 +45,7 @@ jobs:
               embeds: [{
                 title: ("⬆️ Major update proposed: " + $repo),
                 description: ("**" + $deps + "** " + $from + " → " + $to + "\n" +
-                  "It won't merge itself. Check the changelog for breaking changes, then merge or close: " +
+                  "Not merged automatically: check the changelog for breaking changes, then merge or close it. " +
                   "[PR #" + $num + "](" + $url + ")"),
                 color: 15105570,
                 footer: { text: $repo }
