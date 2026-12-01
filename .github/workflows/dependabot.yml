@@ -1,0 +1,54 @@
+name: Dependabot
+
+# Dependabot's PRs (see .github/dependabot.yml and ~/projects/k8s/SECURITY.md).
+#
+# - A major update is announced in #homelab when its PR opens, so there's time to
+#   read the changelog for breaking changes before anyone merges it. Majors never
+#   merge themselves.
+# - Nothing merges itself here yet: this repo's CI runs no tests on pull requests
+#   to gate a merge on (tm 5342d2e2). Dependabot's PRs wait for a person or an agent.
+
+on:
+  pull_request:
+    types: [opened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  triage:
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Announce a major update in #homelab
+        if: steps.meta.outputs.update-type == 'version-update:semver-major'
+        env:
+          WEBHOOK: ${{ secrets.SECURITY_DISCORD_WEBHOOK }}
+          REPO: ${{ github.repository }}
+          DEPS: ${{ steps.meta.outputs.dependency-names }}
+          FROM: ${{ steps.meta.outputs.previous-version }}
+          TO: ${{ steps.meta.outputs.new-version }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then echo "SECURITY_DISCORD_WEBHOOK not set: skipping"; exit 0; fi
+          payload=$(jq -n --arg repo "$REPO" --arg deps "$DEPS" --arg from "$FROM" --arg to "$TO" \
+            --arg url "$PR_URL" --arg num "$PR_NUM" '{
+              username: "Dependabot",
+              embeds: [{
+                title: ("⬆️ Major update proposed: " + $repo),
+                description: ("**" + $deps + "** " + $from + " → " + $to + "\n" +
+                  "It won't merge itself. Check the changelog for breaking changes, then merge or close: " +
+                  "[PR #" + $num + "](" + $url + ")"),
+                color: 15105570,
+                footer: { text: $repo }
+              }]
+            }')
+          curl -sf -X POST -H "Content-Type: application/json" -d "$payload" "$WEBHOOK"
