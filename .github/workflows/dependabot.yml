@@ -89,11 +89,16 @@ jobs:
             echo "Outside weekday 10:00-15:00 Europe/London (day $day, hour $hour)"; exit 0
           fi
           for n in $(gh pr list -R "$GITHUB_REPOSITORY" --label automerge --author app/dependabot --state open --json number --jq '.[].number'); do
-            state=$(gh pr view "$n" -R "$GITHUB_REPOSITORY" --json mergeable,statusCheckRollup --jq '
-              [ .mergeable,
-                ([.statusCheckRollup[] | select(.name == env.REQUIRED_CHECK and .conclusion == "SUCCESS")] | length > 0),
-                ([.statusCheckRollup[] | select((.status // "COMPLETED") != "COMPLETED" or ((.conclusion // "SUCCESS") | IN("SUCCESS","SKIPPED","NEUTRAL") | not))] | length == 0)
-              ] | @tsv')
+            # GitHub works out mergeability lazily and reports UNKNOWN until asked;
+            # ask again for a few seconds rather than skip the PR (seen 2026-12-01).
+            for _ in 1 2 3 4 5 6; do
+              state=$(gh pr view "$n" -R "$GITHUB_REPOSITORY" --json mergeable,statusCheckRollup --jq '
+                [ .mergeable,
+                  ([.statusCheckRollup[] | select(.name == env.REQUIRED_CHECK and .conclusion == "SUCCESS")] | length > 0),
+                  ([.statusCheckRollup[] | select((.status // "COMPLETED") != "COMPLETED" or ((.conclusion // "SUCCESS") | IN("SUCCESS","SKIPPED","NEUTRAL") | not))] | length == 0)
+                ] | @tsv')
+              case "$state" in UNKNOWN*) sleep 5 ;; *) break ;; esac
+            done
             echo "PR #$n: mergeable, required check passed, everything green = $state"
             if [ "$state" = "$(printf 'MERGEABLE\ttrue\ttrue')" ]; then
               gh pr merge "$n" -R "$GITHUB_REPOSITORY" --squash --delete-branch
