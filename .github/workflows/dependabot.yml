@@ -5,12 +5,17 @@ name: Dependabot
 # - A major update is announced in #homelab when its PR opens, so there's time to
 #   read the changelog for breaking changes before anyone merges it. Majors never
 #   merge themselves.
-# - Nothing merges itself here yet: this repo's CI runs no tests on pull requests
-#   to gate a merge on (tm 5342d2e2). Dependabot's PRs wait for a person or an agent.
+# - A patch or minor update is labelled `automerge` when its PR opens. The sweep
+#   below merges it once CI's tests (`test`, a smoke test where there are no unit tests yet) have passed, on weekdays 10:00-15:00
+#   UK, and that's all: this repo has no CI build yet (the image is built by hand, tm 48040ef7).
 
 on:
   pull_request:
     types: [opened]
+  schedule:
+    # 10:30, 12:30, 14:30 UTC; the step checks UK hours (in BST the last run is skipped).
+    - cron: "30 10,12,14 * * 1-5"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -52,3 +57,45 @@ jobs:
               }]
             }')
           curl -sf -X POST -H "Content-Type: application/json" -d "$payload" "$WEBHOOK"
+
+      - name: Label a patch or minor update for the merge sweep
+        if: contains(fromJSON('["version-update:semver-patch","version-update:semver-minor"]'), steps.meta.outputs.update-type)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          gh label create automerge --color 0e8a16 --description "Dependabot patch/minor: merged by the sweep once CI passes" -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh pr edit "$PR_URL" --add-label automerge
+
+  # Merges labelled Dependabot PRs whose checks have all passed, on weekdays
+  # 10:00-15:00 UK only (~/projects/k8s/SCHEDULE.md: a merge builds and deploys).
+  # Merges with GITHUB_TOKEN, so no personal token to keep; GITHUB_TOKEN's merge
+  # has nothing to trigger here yet: no CI build (tm 48040ef7).
+  sweep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REQUIRED_CHECK: test
+    steps:
+      - name: Merge green Dependabot PRs in safe hours
+        run: |
+          day=$(TZ=Europe/London date +%u); hour=$(TZ=Europe/London date +%H)
+          if [ "$day" -gt 5 ] || [ "$hour" -lt 10 ] || [ "$hour" -ge 15 ]; then
+            echo "Outside weekday 10:00-15:00 Europe/London (day $day, hour $hour)"; exit 0
+          fi
+          for n in $(gh pr list -R "$GITHUB_REPOSITORY" --label automerge --author app/dependabot --state open --json number --jq '.[].number'); do
+            state=$(gh pr view "$n" -R "$GITHUB_REPOSITORY" --json mergeable,statusCheckRollup --jq '
+              [ .mergeable,
+                ([.statusCheckRollup[] | select(.name == env.REQUIRED_CHECK and .conclusion == "SUCCESS")] | length > 0),
+                ([.statusCheckRollup[] | select((.status // "COMPLETED") != "COMPLETED" or ((.conclusion // "SUCCESS") | IN("SUCCESS","SKIPPED","NEUTRAL") | not))] | length == 0)
+              ] | @tsv')
+            echo "PR #$n: mergeable, required check passed, everything green = $state"
+            if [ "$state" = "$(printf 'MERGEABLE\ttrue\ttrue')" ]; then
+              gh pr merge "$n" -R "$GITHUB_REPOSITORY" --squash --delete-branch
+            fi
+          done
