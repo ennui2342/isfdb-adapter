@@ -4,7 +4,11 @@
 #   see docker-compose.yml's `refresh` service or run it via cron/CronJob)
 FROM python:3.12-slim
 
+# python:3.12-slim lags Debian security updates (2026-12-03: the libzstd1 fix
+# for CVE-2026-124851 was in trixie-security, the base image didn't have it),
+# so upgrade what's already installed rather than wait for a new base image.
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends mariadb-client && \
     rm -rf /var/lib/apt/lists/*
 
