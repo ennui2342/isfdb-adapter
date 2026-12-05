@@ -8,7 +8,8 @@
    downloads page instead, scraping the same Drive link out of a "Database
    Backups" table there — that broke when Cloudflare's protection on the
    wiki started blocking `cloudscraper` too; ISFDB shared this folder
-   directly as the replacement, so it's now the primary source.
+   directly as the replacement, so it's now the primary source. If that
+   folder goes quiet, ISFDB's backups blog page says where it moved to.
 2. Download it via gdown (handles Google Drive's large-file confirm-token
    flow) to a local scratch file.
 3. Import into a staging database, sanity-check row counts, then atomically
@@ -58,6 +59,12 @@ DISCORD_COLOR_BY_LEVEL = {"info": 0x5865F2, "warn": 0xFAA61A, "error": 0xED4245}
 # confirmed against
 # https://drive.google.com/drive/folders/1AYZeKh4Jmv1FRQjrFYDPCv78aQfICohP
 BACKUPS_FOLDER_ID = "1AYZeKh4Jmv1FRQjrFYDPCv78aQfICohP"
+
+# ISFDB keeps the current Backups folder's link on this blog page, for when
+# the folder moves (added 2026-12-05, after the move above). Read only when
+# BACKUPS_FOLDER_ID has gone quiet: see find_latest_backup.
+BACKUPS_PAGE_URL = "https://isfdb.blogspot.com/p/backups.html"
+_FOLDER_LINK_RE = re.compile(r"drive\.google\.com/drive/(?:u/\d+/)?folders/([A-Za-z0-9_-]{10,})")
 
 # ISFDB posts a new backup roughly weekly; if the newest one we can see is
 # older than this, either they've missed a week or find_latest_backup's
@@ -115,9 +122,9 @@ def notify_discord(title: str, fields: dict, level: str = "info") -> None:
 _BACKUP_NAME_RE = re.compile(r"^backup-MySQL-55-(\d{4}-\d{2}-\d{2})\.zip$")
 
 
-def find_latest_backup() -> tuple[str, str]:
+def newest_backup_in(folder_id: str) -> tuple[str, str]:
     """Returns (file_id, date) for the newest 5.5-compatible MySQL dump in
-    ISFDB's shared Backups Drive folder.
+    one of ISFDB's shared Backups Drive folders.
 
     gdown's folder listing scrapes a preview payload Google embeds in the
     folder page's HTML rather than paginating the true full listing — for a
@@ -125,14 +132,14 @@ def find_latest_backup() -> tuple[str, str]:
     a few dozen entries. But that snippet has reliably spanned both ends of
     the name-sorted list in testing, which is enough since we only need the
     newest file (names sort chronologically, being zero-padded ISO dates)
-    — and MAX_BACKUP_AGE_DAYS below catches it if that ever stops holding.
+    — and MAX_BACKUP_AGE_DAYS catches it if that ever stops holding.
     """
     entries = gdown.download_folder(
-        id=BACKUPS_FOLDER_ID, skip_download=True, quiet=True, remaining_ok=True,
+        id=folder_id, skip_download=True, quiet=True, remaining_ok=True,
     )
     if not entries:
         raise RuntimeError(
-            "could not list ISFDB backups Drive folder — folder id or sharing may have changed"
+            f"could not list ISFDB backups Drive folder {folder_id} — folder id or sharing may have changed"
         )
 
     best_date = None
@@ -148,17 +155,77 @@ def find_latest_backup() -> tuple[str, str]:
 
     if best_id is None:
         raise RuntimeError(
-            "no backup-MySQL-55-*.zip files found in Drive folder — naming convention may have changed"
+            f"no backup-MySQL-55-*.zip files found in Drive folder {folder_id} — naming convention may have changed"
         )
-
-    age_days = (datetime.date.today() - datetime.date.fromisoformat(best_date)).days
-    if age_days > MAX_BACKUP_AGE_DAYS:
-        raise RuntimeError(
-            f"newest backup found is {best_date} ({age_days}d old) — expected a new one roughly "
-            f"weekly; either ISFDB hasn't posted one or the Drive folder scrape missed it"
-        )
-
     return best_id, best_date
+
+
+def backup_age_days(date_text: str) -> int:
+    return (datetime.date.today() - datetime.date.fromisoformat(date_text)).days
+
+
+def folder_from_backups_page() -> str:
+    """The Drive folder ISFDB's backups blog page currently links to."""
+    resp = requests.get(BACKUPS_PAGE_URL, timeout=30)
+    resp.raise_for_status()
+    m = _FOLDER_LINK_RE.search(resp.text)
+    if not m:
+        raise RuntimeError(f"no Drive folder link on {BACKUPS_PAGE_URL} — its layout may have changed")
+    return m.group(1)
+
+
+def find_latest_backup() -> tuple[str, str]:
+    """Returns (file_id, date) for the newest dump, from BACKUPS_FOLDER_ID,
+    or from the folder ISFDB's backups page links to if that one has gone
+    quiet.
+
+    A quiet folder means either ISFDB hasn't posted for a while (normal:
+    there are gaps of a week or two) or they've moved to a new folder (no
+    notice; the old one still lists fine). The page tells the two apart:
+    if it still links to our folder, it's a gap and we fail as before
+    (last week's data stays live); if it links elsewhere and that folder
+    has a fresh dump, use it. The move is posted to Discord, so
+    BACKUPS_FOLDER_ID can be updated to match, but each run follows the
+    page by itself until then.
+    """
+    try:
+        file_id, backup_date = newest_backup_in(BACKUPS_FOLDER_ID)
+        age = backup_age_days(backup_date)
+        if age <= MAX_BACKUP_AGE_DAYS:
+            return file_id, backup_date
+        problem = f"newest backup in Drive folder {BACKUPS_FOLDER_ID} is {backup_date} ({age}d old)"
+    except Exception as e:
+        problem = str(e)
+
+    log.warning("%s; checking %s for a new folder", problem, BACKUPS_PAGE_URL)
+    try:
+        page_folder = folder_from_backups_page()
+    except Exception as e:
+        raise RuntimeError(f"{problem}, and could not read ISFDB's backups page: {e}") from e
+
+    if page_folder == BACKUPS_FOLDER_ID:
+        raise RuntimeError(
+            f"{problem}; ISFDB's backups page still links to this folder, so no new dump "
+            f"has been posted yet (expected roughly weekly)"
+        )
+
+    log.info("ISFDB's backups page now links to Drive folder %s", page_folder)
+    try:
+        file_id, backup_date = newest_backup_in(page_folder)
+    except Exception as e:
+        raise RuntimeError(f"{problem}; the backups page's new folder {page_folder} failed too: {e}") from e
+    age = backup_age_days(backup_date)
+    if age > MAX_BACKUP_AGE_DAYS:
+        raise RuntimeError(
+            f"{problem}; the backups page's new folder {page_folder} is no better: "
+            f"newest backup there is {backup_date} ({age}d old)"
+        )
+
+    notify_discord("isfdb-refresh: ISFDB's backups have moved", {
+        "old folder": BACKUPS_FOLDER_ID, "new folder": page_folder, "backup": backup_date,
+        "action": "following the new folder; update BACKUPS_FOLDER_ID in refresh.py",
+    }, level="warn")
+    return file_id, backup_date
 
 
 def extract_dump(zip_path: str, tmpdir: str) -> str:
