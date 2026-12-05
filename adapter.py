@@ -92,6 +92,11 @@ def isbn13_to_10(isbn13: str) -> str | None:
 
 def isbn_candidates(raw: str) -> list[str]:
     cleaned = clean_isbn(raw)
+    # Nothing ISBN-like left: "notanisbn" cleans to "", and pub_isbn = ''
+    # matches every pub without an ISBN, so /isbn/notanisbn returned
+    # Generation Star Wars (found smoke-testing a rollout, 2026-12-05).
+    if not cleaned:
+        raise HTTPException(status_code=404, detail="isbn not found")
     candidates = [cleaned]
     if len(cleaned) == 10:
         c13 = isbn10_to_13(cleaned)

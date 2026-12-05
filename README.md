@@ -74,7 +74,9 @@ Liveness/readiness check. `{"status": "ok"}`.
 
 ### `GET /isbn/{isbn}`
 
-Look up a single edition by ISBN-10 or ISBN-13.
+Look up a single edition by ISBN-10 or ISBN-13. Hyphens, spaces and
+anything else that isn't a digit or `X` are ignored; an `{isbn}` with none
+left (`/isbn/notanisbn`) is a `404`, here and on `/isbn/{isbn}/editions`.
 
 ```
 curl http://localhost:8080/isbn/0441172717
