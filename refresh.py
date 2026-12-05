@@ -53,9 +53,11 @@ DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK")
 DISCORD_COLOR_BY_LEVEL = {"info": 0x5865F2, "warn": 0xFAA61A, "error": 0xED4245}
 
 # ISFDB's shared "Backups" folder — public, "Anyone with the link" viewer,
-# no auth needed. Confirmed 2026-08-26 against
-# https://drive.google.com/drive/u/0/folders/1Rwb0APUw2HwHo5uLqCRe52hDlyVkKeHv
-BACKUPS_FOLDER_ID = "1Rwb0APUw2HwHo5uLqCRe52hDlyVkKeHv"
+# no auth needed. Moved 2026-12-05 (the old folder,
+# 1Rwb0APUw2HwHo5uLqCRe52hDlyVkKeHv, stopped at the 2026-11-14 dump);
+# confirmed against
+# https://drive.google.com/drive/folders/1AYZeKh4Jmv1FRQjrFYDPCv78aQfICohP
+BACKUPS_FOLDER_ID = "1AYZeKh4Jmv1FRQjrFYDPCv78aQfICohP"
 
 # ISFDB posts a new backup roughly weekly; if the newest one we can see is
 # older than this, either they've missed a week or find_latest_backup's
