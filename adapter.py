@@ -31,6 +31,7 @@ import pymysql
 import pymysql.cursors
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 app = FastAPI(title="isfdb-adapter")
 
@@ -1035,6 +1036,113 @@ def publication_series(pub_series_id: int):
             "name": series["pub_series_name"],
             "publications": book_results(cur, cur.fetchall()),
         }
+
+
+class ReleasesQuery(BaseModel):
+    author_ids: list[int]
+    since: str  # YYYY-MM-DD
+
+
+@app.post("/releases")
+def releases(query: ReleasesQuery):
+    """Book-length title records first published on or after `since`
+    (forthcoming ones included), by any of `author_ids` or their pen names
+    either way round — new books by the authors a catalogue already has
+    (opsimath's nightly "new books by your authors", 2026-12-06; it
+    replaced scraping ISFDB's forthcoming-books page). Each with its type,
+    language, the title it's a variant of (a retitling or translation), and
+    its authors with their death dates, for the caller to judge what counts
+    as new. `matched_author_ids`: which of the given ids led to it.
+    `variant_of_language` / `variant_of_date`: the original a variant is of
+    (a new English translation vs an old book retitled);
+    `contents_first_date`: the earliest of the stories inside it (a
+    chapbook of a 1950s story is a reprint, whatever its own date)."""
+    ids = sorted(set(query.author_ids))
+    if not ids or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", query.since):
+        raise HTTPException(status_code=400, detail="author_ids and since (YYYY-MM-DD) needed")
+    with db() as conn, conn.cursor() as cur:
+        # each given author's pen names and real names, mapped back to it
+        cur.execute(
+            "SELECT author_id AS a, pseudonym AS b FROM pseudonyms WHERE author_id IN %s OR pseudonym IN %s",
+            (ids, ids),
+        )
+        given = set(ids)
+        via: dict[int, set[int]] = {i: {i} for i in ids}
+        for r in cur.fetchall():
+            for mine, other in ((r["a"], r["b"]), (r["b"], r["a"])):
+                if mine in given:
+                    via.setdefault(other, set()).add(mine)
+        cur.execute(
+            """
+            SELECT t.title_id, t.title_title, t.title_copyright, t.title_ttype, t.title_parent,
+                   l.lang_code, ca.author_id
+            FROM canonical_author ca
+            JOIN titles t ON t.title_id = ca.title_id
+            LEFT JOIN languages l ON l.lang_id = t.title_language
+            WHERE ca.author_id IN %s AND t.title_ttype IN %s
+              AND t.title_copyright >= %s AND t.title_copyright <> '8888-00-00'
+            """,
+            (list(via), BOOK_TTYPES, query.since),
+        )
+        titles: dict[int, dict] = {}
+        for r in cur.fetchall():
+            t = titles.setdefault(r["title_id"], {
+                "_isfdb_title_id": r["title_id"],
+                "title": r["title_title"],
+                "type": r["title_ttype"],
+                "date": date_str(r["title_copyright"]) or None,
+                "language": r.get("lang_code") or "",
+                "variant_of": r.get("title_parent") or None,
+                "matched_author_ids": set(),
+            })
+            t["matched_author_ids"] |= via.get(r["author_id"], set())
+        if not titles:
+            return []
+        cur.execute(
+            """
+            SELECT ca.title_id, a.author_id, a.author_canonical, a.author_deathdate
+            FROM canonical_author ca JOIN authors a ON a.author_id = ca.author_id
+            WHERE ca.title_id IN %s
+            """,
+            (list(titles),),
+        )
+        authors: dict[int, list] = {}
+        for r in cur.fetchall():
+            authors.setdefault(r["title_id"], []).append({
+                "id": r["author_id"], "name": r["author_canonical"],
+                "died_date": date_str(r.get("author_deathdate")) or None,
+            })
+        parents = [t["variant_of"] for t in titles.values() if t["variant_of"]]
+        originals: dict[int, dict] = {}
+        if parents:
+            cur.execute(
+                "SELECT t.title_id, t.title_copyright, l.lang_code FROM titles t"
+                " LEFT JOIN languages l ON l.lang_id = t.title_language WHERE t.title_id IN %s",
+                (parents,),
+            )
+            originals = {r["title_id"]: r for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT pc.title_id, MIN(NULLIF(t2.title_copyright, '0000-00-00')) AS first
+            FROM pub_content pc
+            JOIN pub_content pc2 ON pc2.pub_id = pc.pub_id
+            JOIN titles t2 ON t2.title_id = pc2.title_id
+            WHERE pc.title_id IN %s AND t2.title_ttype IN ('SHORTFICTION', 'NOVEL')
+            GROUP BY pc.title_id
+            """,
+            (list(titles),),
+        )
+        contents = {r["title_id"]: r["first"] for r in cur.fetchall()}
+        out = []
+        for tid, t in titles.items():
+            original = originals.get(t["variant_of"]) or {}
+            out.append({
+                **t, "matched_author_ids": sorted(t["matched_author_ids"]), "authors": authors.get(tid, []),
+                "variant_of_language": original.get("lang_code") or None,
+                "variant_of_date": date_str(original.get("title_copyright")) or None,
+                "contents_first_date": date_str(contents.get(tid)) or None,
+            })
+        return sorted(out, key=lambda t: (t["date"] or "", t["_isfdb_title_id"]))
 
 
 @app.get("/authors/search")
