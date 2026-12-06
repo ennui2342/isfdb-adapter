@@ -34,7 +34,10 @@ ISFDB Backups Drive folder (public) ──weekly──▶ refresh.py ──impor
   (`cloudscraper` handling Cloudflare's JS challenge, then a form POST for
   the wiki login) — that broke when Cloudflare's protection started
   blocking `cloudscraper` too. ISFDB shared the Drive folder directly as
-  the replacement.
+  the replacement. ISFDB moves that folder now and then; when the
+  configured one has no dump newer than 14 days (or can't be listed),
+  `refresh.py` reads ISFDB's [backups page](https://isfdb.blogspot.com/p/backups.html),
+  which links to the current folder, and follows it if it has moved.
 - **`adapter.py`** — a FastAPI app that queries the mirror and returns JSON
   shaped for easy consumption (ISBN-10/13 normalization, MySQL's zero-date
   quirks cleaned up, FULLTEXT-indexed search instead of `LIKE '%...%'` full
