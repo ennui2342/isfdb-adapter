@@ -135,7 +135,7 @@ def newest_backup_in(folder_id: str) -> tuple[str, str]:
     — and MAX_BACKUP_AGE_DAYS catches it if that ever stops holding.
     """
     entries = gdown.download_folder(
-        id=folder_id, skip_download=True, quiet=True, remaining_ok=True,
+        id=folder_id, skip_download=True, quiet=True,
     )
     if not entries:
         raise RuntimeError(
