@@ -2,7 +2,7 @@
 #   default command → adapter.py (long-running HTTP query API)
 #   command override → refresh.py (weekly login/scrape/download/import;
 #   see docker-compose.yml's `refresh` service or run it via cron/CronJob)
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # python:3.12-slim lags Debian security updates (2026-12-03: the libzstd1 fix
 # for CVE-2026-124851 was in trixie-security, the base image didn't have it),
