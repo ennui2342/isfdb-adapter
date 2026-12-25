@@ -128,7 +128,8 @@ Every printing result now also carries `pub_series`, `pub_series_num` and
 `_isfdb_pub_series_id` (empty / null when the printing isn't in a line).
 It also names the title's story series: `series` (The Snow Queen Cycle)
 beside `_isfdb_series_id` and `_isfdb_series_num` (empty / null when the
-title isn't in one).
+title isn't in one). A variant title with no series of its own (a pen name, a
+retitling) gives its main title's, when that's in the same language.
 `_isfdb_author_ids` lists each of `authors`' ISFDB author ids, in the same
 order.
 

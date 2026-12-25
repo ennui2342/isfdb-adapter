@@ -189,6 +189,21 @@ def cached(cache: dict | None, key, fetch):
     return cache[key]
 
 
+# A printing's story series and its number there: its title's own, else its
+# main title's. ISFDB keeps the series on the main title record only, and a
+# book published under a pen name is a variant of it: Evening's Empires as
+# by Paul McAuley (1601050) names no series, its main title by Paul J.
+# McAuley (1601052) is The Quiet War #4. The number comes from whichever
+# record gave the series, never one from each.
+# Only a main title in the same language: a translation's is the original,
+# whose series goes by its original name (The Last Wish: Saga o wiedźminie).
+TITLE_SERIES = """
+    CASE WHEN t.series_id > 0 THEN t.series_id ELSE main.series_id END AS series_id,
+    CASE WHEN t.series_id > 0 THEN t.title_seriesnum ELSE main.title_seriesnum END AS title_seriesnum"""
+MAIN_TITLE = """LEFT JOIN titles main ON main.title_id = t.title_parent
+            AND (main.title_language = t.title_language OR main.title_language IS NULL OR t.title_language IS NULL)"""
+
+
 def book_results(cur, pubs) -> list[dict]:
     """Printings as BookResults, sharing one lookup cache."""
     pubs = list(pubs)
@@ -207,9 +222,10 @@ def prefetch(cur, pubs: list[dict], cache: dict):
     ctype = {p["pub_id"]: p.get("pub_ctype") or "" for p in pubs}
     cur.execute(
         """
-        SELECT pc.pub_id, t.title_id, t.title_title, t.title_language, t.series_id, t.title_seriesnum, t.title_ttype
+        SELECT pc.pub_id, t.title_id, t.title_title, t.title_language, """ + TITLE_SERIES + """, t.title_ttype
         FROM pub_content pc
         JOIN titles t ON t.title_id = pc.title_id
+        """ + MAIN_TITLE + """
         WHERE pc.pub_id IN %s AND t.title_ttype IN %s
         """,
         (ids, BOOK_TTYPES),
@@ -252,9 +268,10 @@ def book_result_from_pub(cur, pub: dict, cache: dict | None = None) -> dict:
     def own_title():
         cur.execute(
             """
-            SELECT t.title_id, t.title_title, t.title_language, t.series_id, t.title_seriesnum
+            SELECT t.title_id, t.title_title, t.title_language, """ + TITLE_SERIES + """
             FROM pub_content pc
             JOIN titles t ON t.title_id = pc.title_id
+            """ + MAIN_TITLE + """
             WHERE pc.pub_id = %s AND t.title_ttype IN %s
             ORDER BY t.title_ttype = %s DESC, t.title_id
             LIMIT 1
