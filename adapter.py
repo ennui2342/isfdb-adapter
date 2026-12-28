@@ -17,6 +17,8 @@ Endpoints:
   GET /series/{series_id}/volumes ordered per-volume list for a series
   GET /pubseries/{id}             a publisher's line (ISFDB publication
                                    series) and every printing in it
+  GET /magazines/search?q=        magazines by name
+  GET /magazines/{series_id}/issues  every printing of every issue
   GET /authors/search?q=          freetext author-name search
   GET /authors/{author_id}        full author profile + bibliography
   GET /health                     liveness/readiness
@@ -45,8 +47,14 @@ DB_NAME = os.environ.get("DB_NAME", "isfdb")
 # them out meant an anthology's ISBN came back with no title id, its
 # printings couldn't be listed, and search never found it (opsimath,
 # Continuum 4, 2026-11-08). MAGAZINE/FANZINE issues are periodicals, not
-# books, and stay out.
+# books, and stay out: they have endpoints of their own (/magazines/...).
 BOOK_TTYPES = ("NOVEL", "COLLECTION", "OMNIBUS", "CHAPBOOK", "ANTHOLOGY", "NONFICTION")
+
+# How ISFDB holds a magazine: each issue is a publication of one of these
+# types, and its title record is of type EDITOR, a year of an editor's work
+# ("Interzone - 1985") shared by that year's issues. The magazine itself is
+# the EDITOR records' series.
+MAGAZINE_CTYPES = ("MAGAZINE", "FANZINE")
 
 _ISBN_CLEAN_RE = re.compile(r"[^0-9Xx]")
 
@@ -367,6 +375,10 @@ def book_result_from_pub(cur, pub: dict, cache: dict | None = None) -> dict:
             return srow["series_title"] if srow else None
         series_name = cached(cache, ("series", title_row["series_id"]), series_title)
 
+    # A magazine issue with an ISBN (Shoreline of Infinity) isn't a book: say
+    # which magazine it's an issue of, so a consumer can file it there.
+    magazine = magazine_of_pub(cur, pub["pub_id"]) if pub.get("pub_ctype") in MAGAZINE_CTYPES else None
+
     isbn = clean_isbn(pub.get("pub_isbn") or "")
     isbn10 = isbn13 = None
     if len(isbn) == 10:
@@ -407,7 +419,26 @@ def book_result_from_pub(cur, pub: dict, cache: dict | None = None) -> dict:
         "pub_series": pub_series or "",
         "pub_series_num": (pub.get("pub_series_num") or "").strip(),
         "_isfdb_pub_series_id": pub.get("pub_series_id") or None,
+        "_isfdb_pub_type": pub.get("pub_ctype") or "",
+        "magazine": magazine,
     }
+
+
+def magazine_of_pub(cur, pub_id) -> dict | None:
+    """The magazine an issue belongs to; None when ISFDB files it in none."""
+    cur.execute(
+        """
+        SELECT s.series_id, s.series_title FROM pub_content pc
+        JOIN titles t ON t.title_id = pc.title_id
+        """ + MAIN_TITLE + """
+        JOIN series s ON s.series_id = CASE WHEN t.series_id > 0 THEN t.series_id ELSE main.series_id END
+        WHERE pc.pub_id = %s AND t.title_ttype = 'EDITOR'
+        ORDER BY t.title_id LIMIT 1
+        """,
+        (pub_id,),
+    )
+    row = cur.fetchone()
+    return {"id": row["series_id"], "name": row["series_title"]} if row else None
 
 
 @app.get("/health")
@@ -1160,6 +1191,144 @@ def releases(query: ReleasesQuery):
                 "contents_first_date": date_str(contents.get(tid)) or None,
             })
         return sorted(out, key=lambda t: (t["date"] or "", t["_isfdb_title_id"]))
+
+
+def editor_titles(cur, series_ids) -> dict:
+    """{series_id: [title_id]} of the EDITOR records in each magazine.
+    A year credited to a variant of the editor's name is a variant title,
+    which names no series itself, only its main title does: 82 issues of
+    Astounding / Analog (15031) and 11 of Interzone (2026-12-28)."""
+    found: dict = {sid: [] for sid in series_ids}
+    if not found:
+        return found
+    ids = list(found)
+    cur.execute(
+        "SELECT title_id, series_id FROM titles WHERE title_ttype = 'EDITOR' AND series_id IN %s",
+        (ids,),
+    )
+    for r in cur.fetchall():
+        found[r["series_id"]].append(r["title_id"])
+    cur.execute(
+        """
+        SELECT t.title_id, main.series_id FROM titles main
+        JOIN titles t ON t.title_parent = main.title_id
+            AND (main.title_language = t.title_language OR main.title_language IS NULL OR t.title_language IS NULL)
+        WHERE main.title_ttype = 'EDITOR' AND main.series_id IN %s
+            AND t.title_ttype = 'EDITOR' AND (t.series_id IS NULL OR t.series_id <= 0)
+        """,
+        (ids,),
+    )
+    for r in cur.fetchall():
+        found[r["series_id"]].append(r["title_id"])
+    return found
+
+
+@app.get("/magazines/search")
+def search_magazines(q: str, limit: int = 20):
+    """Magazines by name, exact names first, then the longest runs. One
+    magazine can be several of ISFDB's series (Astounding Stories, Astounding /
+    Analog, Analog), which share a `parent`."""
+    q = q.strip()
+    if len(q) < 2:
+        raise HTTPException(status_code=400, detail="query too short")
+    like = "%" + re.sub(r"([%_\\])", r"\\\1", q) + "%"
+    with db() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT s.series_id, s.series_title, p.series_id AS parent_id, p.series_title AS parent_title
+            FROM series s LEFT JOIN series p ON p.series_id = s.series_parent
+            WHERE s.series_title LIKE %s
+            """,
+            (like,),
+        )
+        series = {r["series_id"]: r for r in cur.fetchall()}
+        magazine_of = {tid: sid for sid, tids in editor_titles(cur, series).items() for tid in tids}
+        pubs: dict = {}
+        if magazine_of:
+            cur.execute(
+                """
+                SELECT pc.title_id, p.pub_id, p.pub_year FROM pub_content pc
+                JOIN pubs p ON p.pub_id = pc.pub_id
+                WHERE pc.title_id IN %s AND p.pub_ctype IN %s
+                """,
+                (list(magazine_of), MAGAZINE_CTYPES),
+            )
+            for r in cur.fetchall():
+                pubs.setdefault(magazine_of[r["title_id"]], {})[r["pub_id"]] = date_year(r["pub_year"])
+        out = []
+        for sid, found in pubs.items():
+            years = [y for y in found.values() if y]
+            s = series[sid]
+            out.append({
+                "id": sid,
+                "name": s["series_title"],
+                "parent": {"id": s["parent_id"], "name": s["parent_title"]} if s["parent_id"] else None,
+                "publication_count": len(found),
+                "first_year": min(years, default=None),
+                "last_year": max(years, default=None),
+            })
+        out.sort(key=lambda m: (m["name"].lower() != q.lower(), -m["publication_count"], m["id"]))
+        return out[:limit]
+
+
+@app.get("/magazines/{series_id}/issues")
+def magazine_issues(series_id: int):
+    """Every publication of a magazine, in date order. A publication is one
+    printing of an issue, so an issue sold in print and as an ebook is here
+    twice. ISFDB has no field for an issue's number: it's free text in the
+    note ("#94 ..."), handed over as it is for the consumer to read."""
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT series_id, series_title FROM series WHERE series_id = %s", (series_id,))
+        series = cur.fetchone()
+        titles = editor_titles(cur, [series_id])[series_id]
+        if not series or not titles:
+            raise HTTPException(status_code=404, detail="magazine not found")
+        cur.execute(
+            """
+            SELECT DISTINCT p.pub_id, p.pub_title, p.pub_year, p.pub_ptype, p.pub_ctype, p.pub_price,
+                   p.pub_pages, p.pub_isbn, p.pub_catalog, p.pub_frontimage, pb.publisher_name, n.note_note
+            FROM pub_content pc
+            JOIN pubs p ON p.pub_id = pc.pub_id
+            LEFT JOIN publishers pb ON pb.publisher_id = p.publisher_id
+            LEFT JOIN notes n ON n.note_id = p.note_id
+            WHERE pc.title_id IN %s AND p.pub_ctype IN %s
+            """,
+            (titles, MAGAZINE_CTYPES),
+        )
+        pubs = cur.fetchall()
+        artists: dict = {}
+        if pubs:
+            cur.execute(
+                """
+                SELECT DISTINCT pc.pub_id, a.author_canonical
+                FROM pub_content pc
+                JOIN titles t ON t.title_id = pc.title_id
+                JOIN canonical_author ca ON ca.title_id = t.title_id
+                JOIN authors a ON a.author_id = ca.author_id
+                WHERE pc.pub_id IN %s AND t.title_ttype = 'COVERART'
+                """,
+                ([p["pub_id"] for p in pubs],),
+            )
+            for r in cur.fetchall():
+                artists.setdefault(r["pub_id"], []).append(r["author_canonical"])
+        out = [{
+            "id": p["pub_id"],
+            "title": p["pub_title"] or "",
+            "date": date_str(p["pub_year"]),
+            "type": p["pub_ctype"],
+            "binding": p["pub_ptype"] or "",
+            "publisher": p["publisher_name"] or "",
+            "price": p["pub_price"] or "",
+            "page_count": parse_page_count(p["pub_pages"]),
+            "isbn": clean_isbn(p["pub_isbn"] or ""),
+            "catalog_id": p["pub_catalog"] or "",
+            "cover_url": p["pub_frontimage"] or "",
+            "cover_artists": artists.get(p["pub_id"], []),
+            "note": p["note_note"] or "",
+        } for p in pubs]
+        # undated last
+        out.sort(key=lambda p: (p["date"] == "", p["date"], p["id"]))
+        return {"id": series["series_id"], "name": series["series_title"], "publications": out}
 
 
 @app.get("/authors/search")
