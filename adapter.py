@@ -15,6 +15,8 @@ Endpoints:
   GET /search?q=                  freetext title/author search
   GET /series/search?q=           freetext series-name search
   GET /series/{series_id}/volumes ordered per-volume list for a series
+                                   (?nested=true: and those inside it)
+  POST /series/parents            the series that series sit inside
   GET /pubseries/{id}             a publisher's line (ISFDB publication
                                    series) and every printing in it
   GET /magazines/search?q=        magazines by name
@@ -814,57 +816,108 @@ def search_series(q: str, limit: int = 20):
         return out
 
 
+class SeriesIds(BaseModel):
+    ids: list[int]
+
+
+@app.post("/series/parents")
+def series_parents(query: SeriesIds):
+    """The given series and every series they sit inside, up to the top:
+    ISFDB files a title in one series only, but a series can be part of a
+    bigger one (Cordelia Vorkosigan, in Vorkosigan Universe).
+    `parent_position` is its number there (Heritage of Shannara is 2 in
+    Shannara Universe), null when ISFDB doesn't say, as for 41% of them."""
+    if not query.ids:
+        raise HTTPException(status_code=400, detail="ids needed")
+    found: dict[int, dict] = {}
+    wanted = set(query.ids)
+    asked: set[int] = set()
+    with db() as conn, conn.cursor() as cur:
+        while wanted:  # one step up at a time; each id asked once, so a loop or a missing parent ends
+            asked |= wanted
+            cur.execute(
+                "SELECT series_id, series_title, series_parent, series_parent_position FROM series WHERE series_id IN %s",
+                (sorted(wanted),),
+            )
+            for r in cur.fetchall():
+                found[r["series_id"]] = {
+                    "id": r["series_id"],
+                    "name": r["series_title"],
+                    "parent_id": r["series_parent"] or None,
+                    "parent_position": r["series_parent_position"],
+                }
+            wanted = {s["parent_id"] for s in found.values() if s["parent_id"]} - asked
+    return {"series": sorted(found.values(), key=lambda s: s["id"])}
+
+
+def nested_series(cur, series_id: int) -> list[int]:
+    """A series and every series inside it, however deep."""
+    ids, level = [series_id], [series_id]
+    while level:
+        cur.execute("SELECT series_id FROM series WHERE series_parent IN %s", (level,))
+        level = sorted({r["series_id"] for r in cur.fetchall()} - set(ids))
+        ids += level
+    return ids
+
+
 @app.get("/series/{series_id}/volumes")
-def series_volumes(series_id: int):
+def series_volumes(series_id: int, nested: bool = False):
+    """A series' book-length titles in its order; with `nested`, those of
+    every series inside it too, each naming its own (`series_id`)."""
     with db() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT t.title_id, t.title_title, t.title_seriesnum, t.title_copyright, l.lang_code
+            SELECT t.title_id, t.title_title, t.title_seriesnum, t.title_copyright, t.title_ttype, t.series_id, l.lang_code
             FROM titles t
             LEFT JOIN languages l ON l.lang_id = t.title_language
-            WHERE t.series_id = %s AND t.title_ttype IN %s
+            WHERE t.series_id IN %s AND t.title_ttype IN %s
             ORDER BY t.title_seriesnum IS NULL, t.title_seriesnum ASC, t.title_copyright ASC
             """,
-            (series_id, BOOK_TTYPES),
+            (nested_series(cur, series_id) if nested else [series_id], BOOK_TTYPES),
         )
         titles = cur.fetchall()
         if not titles:
             raise HTTPException(status_code=404, detail="series not found or has no book-length volumes")
 
-        out = []
-        for t in titles:
-            cur.execute(
-                """
-                SELECT p.pub_frontimage FROM pub_content pc
-                JOIN pubs p ON p.pub_id = pc.pub_id
-                WHERE pc.title_id = %s AND p.pub_frontimage IS NOT NULL AND p.pub_frontimage <> ''
-                ORDER BY p.pub_year ASC
-                LIMIT 1
-                """,
-                (t["title_id"],),
-            )
-            cover = cur.fetchone()
-            cur.execute(
-                """
-                SELECT a.author_canonical FROM canonical_author ca
-                JOIN authors a ON a.author_id = ca.author_id
-                WHERE ca.title_id = %s
-                """,
-                (t["title_id"],),
-            )
-            authors = [r["author_canonical"] for r in cur.fetchall()]
-            out.append({
-                "position": float(t["title_seriesnum"]) if t["title_seriesnum"] is not None else 0.0,
-                "title": t["title_title"],
-                "release_date": date_str(t.get("title_copyright")),
-                "cover_url": (cover or {}).get("pub_frontimage") or "",
-                "external_id": str(t["title_id"]),
-                # Added 2026-11-08 for opsimath's series pages: a series can
-                # hold a translation's own omnibus (Le cycle de Tiamat).
-                "language": t.get("lang_code") or "",
-                "authors": authors,
-            })
-        return out
+        # In one go: a universe can hold hundreds of titles.
+        ids = [t["title_id"] for t in titles]
+        cur.execute(
+            """
+            SELECT pc.title_id, p.pub_frontimage FROM pub_content pc
+            JOIN pubs p ON p.pub_id = pc.pub_id
+            WHERE pc.title_id IN %s AND p.pub_frontimage IS NOT NULL AND p.pub_frontimage <> ''
+            ORDER BY p.pub_year ASC
+            """,
+            (ids,),
+        )
+        covers: dict[int, str] = {}
+        for r in cur.fetchall():
+            covers.setdefault(r["title_id"], r["pub_frontimage"])
+        cur.execute(
+            """
+            SELECT ca.title_id, a.author_canonical FROM canonical_author ca
+            JOIN authors a ON a.author_id = ca.author_id
+            WHERE ca.title_id IN %s
+            """,
+            (ids,),
+        )
+        authors: dict[int, list[str]] = {}
+        for r in cur.fetchall():
+            authors.setdefault(r["title_id"], []).append(r["author_canonical"])
+        return [{
+            "position": float(t["title_seriesnum"]) if t["title_seriesnum"] is not None else 0.0,
+            "title": t["title_title"],
+            "release_date": date_str(t.get("title_copyright")),
+            "cover_url": covers.get(t["title_id"], ""),
+            "external_id": str(t["title_id"]),
+            # Added 2026-11-08 for opsimath's series pages: a series can
+            # hold a translation's own omnibus (Le cycle de Tiamat).
+            "language": t.get("lang_code") or "",
+            "authors": authors.get(t["title_id"], []),
+            # NOVEL, OMNIBUS, …; and the series it's filed in itself.
+            "type": t["title_ttype"],
+            "series_id": t["series_id"],
+        } for t in titles]
 
 
 @app.get("/titles/{title_id}")
