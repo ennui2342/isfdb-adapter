@@ -69,7 +69,8 @@ running this in a cluster instead.
 All endpoints return `404` for "not found" and `503` on a database error
 (e.g. mid-refresh). Book-length works only (`NOVEL`, `COLLECTION`,
 `OMNIBUS`, `CHAPBOOK`, `ANTHOLOGY`, `NONFICTION`) — short fiction, essays,
-interior art and magazine issues aren't included.
+interior art and magazine issues aren't included, except that magazines have
+endpoints of their own (`/magazines/...`) and an issue's ISBN is recognised.
 
 ### `GET /health`
 
@@ -107,6 +108,11 @@ publisher reprinting years apart under the original ISBN is common). This
 endpoint returns *some* matching edition, not necessarily the one you meant
 — if you need a specific printing, use `/search` instead, which returns
 every edition separately, and pick the right one from title/publisher/year.
+
+Every printing result carries `_isfdb_pub_type` (`NOVEL`, `MAGAZINE`, ...).
+Some magazines have ISBNs: for an issue of one, `magazine` is the magazine it
+belongs to, `{"id": 40411, "name": "Shoreline of Infinity"}`, the id
+`/magazines/{id}/issues` takes. It's `null` for a book.
 
 ### `GET /isbn/{isbn}/editions`
 
@@ -169,6 +175,35 @@ exist or has no book-length entries.
 ```json
 [{"position": 1.0, "title": "Dune", "release_date": "1965", "cover_url": "https://...", "external_id": "2036"}]
 ```
+
+### `GET /magazines/search?q=&limit=20`
+
+Magazines and fanzines by name, exact names first, then the longest runs:
+
+```json
+[{"id": 9094, "name": "Analog", "parent": {"id": 20473, "name": "Astounding/Analog"},
+  "publication_count": 582, "first_year": 1972, "last_year": 2026}]
+```
+
+ISFDB files a magazine as a series, and one that changed its name as several,
+under a shared `parent` (`null` when there is none).
+
+### `GET /magazines/{id}/issues`
+
+Every publication of the magazine, oldest first and undated last. A publication
+is one printing of an issue, so an issue sold both in print and as an ebook
+appears twice. `404` if the series doesn't exist or isn't a magazine.
+
+```json
+{"id": 25495, "name": "Interzone", "publications": [
+  {"id": 1, "title": "Interzone, January-February 2013", "date": "2013-01",
+   "type": "MAGAZINE", "binding": "tp", "publisher": "TTA Press", "price": "",
+   "page_count": 96, "isbn": "", "catalog_id": "", "cover_url": "",
+   "cover_artists": [], "note": "#244 ..."}]}
+```
+
+ISFDB has no field for an issue's number. It's usually in `note`, as free text
+with HTML ("#94 ...", "Volume 29, Number 5"), which is passed on unread.
 
 ### `GET /authors/search?q=&limit=20`
 
