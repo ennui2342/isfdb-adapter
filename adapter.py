@@ -27,6 +27,7 @@ Endpoints:
 
 "Book-like" title types (excludes short fiction, essays, art, reviews, etc.):
 """
+import html
 import os
 import re
 from contextlib import contextmanager
@@ -205,13 +206,56 @@ def cached(cache: dict | None, key, fetch):
 # by Paul McAuley (1601050) names no series, its main title by Paul J.
 # McAuley (1601052) is The Quiet War #4. The number comes from whichever
 # record gave the series, never one from each.
-# Only a main title in the same language: a translation's is the original,
-# whose series goes by its original name (The Last Wish: Saga o wiedźminie).
+# In whatever language the main title is: The Three-Body Problem is in its
+# Chinese original's series. Until 2026-12-29 translations took none, as the
+# series can go by its original name; series_name() gives the English one
+# where ISFDB has it.
 TITLE_SERIES = """
     CASE WHEN t.series_id > 0 THEN t.series_id ELSE main.series_id END AS series_id,
     CASE WHEN t.series_id > 0 THEN t.title_seriesnum ELSE main.title_seriesnum END AS title_seriesnum"""
-MAIN_TITLE = """LEFT JOIN titles main ON main.title_id = t.title_parent
-            AND (main.title_language = t.title_language OR main.title_language IS NULL OR t.title_language IS NULL)"""
+MAIN_TITLE = "LEFT JOIN titles main ON main.title_id = t.title_parent"
+
+
+def series_name(title: str | None) -> str:
+    """A series' name as an English reader knows it. ISFDB names one from
+    another script with its English name last ("三体系列 / Santi /
+    Remembrance of Earth's Past"), storing the letters as &#19977;. An
+    English name can have a slash too (Neuromancer / Sprawl Trilogy) and is
+    left whole; one with no English name keeps its own (Saga o wiedźminie)."""
+    name = html.unescape(title or "")
+    first, *rest = name.split(" / ")
+    return rest[-1] if rest and any(ord(c) > 0xFF and c.isalpha() for c in first) else name
+
+
+def add_novella_series(cur, rows: list[dict]):
+    """A novella published as a book has two title records: a CHAPBOOK, the
+    book, and a SHORTFICTION, the text in it. ISFDB files the text in the
+    series, never the book, so All Systems Red the book said nothing of The
+    Murderbot Diaries. Gives each chapbook in `rows` that names no series
+    the one of the text it's named after."""
+    books = {r["title_id"]: r for r in rows if r and r["title_ttype"] == "CHAPBOOK" and not r["series_id"]}
+    if not books:
+        return
+    cur.execute(
+        """
+        SELECT cb.title_id AS book_id, """ + TITLE_SERIES + """
+        FROM titles cb
+        JOIN pub_content held ON held.title_id = cb.title_id
+        JOIN pub_content pc ON pc.pub_id = held.pub_id
+        JOIN titles t ON t.title_id = pc.title_id AND t.title_ttype = 'SHORTFICTION' AND t.title_title = cb.title_title
+        """ + MAIN_TITLE + """
+        WHERE cb.title_id IN %s AND (t.series_id > 0 OR main.series_id > 0)
+        ORDER BY t.title_id
+        """,
+        (sorted(books),),
+    )
+    found: dict = {}
+    for r in cur.fetchall():
+        found.setdefault(r["book_id"], r)
+    for r in rows:
+        if r and r["title_id"] in found and not r["series_id"]:
+            r["series_id"] = found[r["title_id"]]["series_id"]
+            r["title_seriesnum"] = found[r["title_id"]]["title_seriesnum"]
 
 
 def book_results(cur, pubs) -> list[dict]:
@@ -241,13 +285,15 @@ def prefetch(cur, pubs: list[dict], cache: dict):
         (ids, BOOK_TTYPES),
     )
     rows: dict = {}
-    for r in cur.fetchall():
+    contents = cur.fetchall()
+    add_novella_series(cur, contents)
+    for r in contents:
         rows.setdefault(r["pub_id"], []).append(r)
     for pid in ids:
         # as book_result_from_pub's own query: the title of the printing's
         # own type first, then the lowest id
         found = sorted(rows.get(pid, []), key=lambda r: (r["title_ttype"] != ctype[pid], r["title_id"]))
-        cache[("title_row", pid)] = ({k: found[0][k] for k in ("title_id", "title_title", "title_language", "series_id", "title_seriesnum")}
+        cache[("title_row", pid)] = ({k: found[0][k] for k in ("title_id", "title_title", "title_language", "title_ttype", "series_id", "title_seriesnum")}
                                      if found else None)
     cur.execute(
         """
@@ -278,7 +324,7 @@ def book_result_from_pub(cur, pub: dict, cache: dict | None = None) -> dict:
     def own_title():
         cur.execute(
             """
-            SELECT t.title_id, t.title_title, t.title_language, """ + TITLE_SERIES + """
+            SELECT t.title_id, t.title_title, t.title_language, t.title_ttype, """ + TITLE_SERIES + """
             FROM pub_content pc
             JOIN titles t ON t.title_id = pc.title_id
             """ + MAIN_TITLE + """
@@ -288,7 +334,9 @@ def book_result_from_pub(cur, pub: dict, cache: dict | None = None) -> dict:
             """,
             (pub["pub_id"], BOOK_TTYPES, pub.get("pub_ctype") or ""),
         )
-        return cur.fetchone()
+        row = cur.fetchone()
+        add_novella_series(cur, [row])
+        return row
     title_row = cached(cache, ("title_row", pub["pub_id"]), own_title)
 
     # Authors with their ISFDB ids (parallel lists), so a consumer can tie
@@ -369,13 +417,13 @@ def book_result_from_pub(cur, pub: dict, cache: dict | None = None) -> dict:
     # The title's story series by name (The Snow Queen Cycle), beside its
     # id and number below — so a consumer can file the book in the series
     # without a further call.
-    series_name = None
+    story_series = ""
     if title_row and title_row.get("series_id"):
         def series_title():
             cur.execute("SELECT series_title FROM series WHERE series_id = %s", (title_row["series_id"],))
             srow = cur.fetchone()
-            return srow["series_title"] if srow else None
-        series_name = cached(cache, ("series", title_row["series_id"]), series_title)
+            return series_name(srow["series_title"]) if srow else ""
+        story_series = cached(cache, ("series", title_row["series_id"]), series_title)
 
     # A magazine issue with an ISBN (Shoreline of Infinity) isn't a book: say
     # which magazine it's an issue of, so a consumer can file it there.
@@ -417,7 +465,7 @@ def book_result_from_pub(cur, pub: dict, cache: dict | None = None) -> dict:
         "_isfdb_title_id": (title_row or {}).get("title_id"),
         "_isfdb_series_id": (title_row or {}).get("series_id"),
         "_isfdb_series_num": (title_row or {}).get("title_seriesnum"),
-        "series": series_name or "",
+        "series": story_series,
         "pub_series": pub_series or "",
         "pub_series_num": (pub.get("pub_series_num") or "").strip(),
         "_isfdb_pub_series_id": pub.get("pub_series_id") or None,
@@ -432,7 +480,8 @@ def magazine_of_pub(cur, pub_id) -> dict | None:
         """
         SELECT s.series_id, s.series_title FROM pub_content pc
         JOIN titles t ON t.title_id = pc.title_id
-        """ + MAIN_TITLE + """
+        LEFT JOIN titles main ON main.title_id = t.title_parent
+            AND (main.title_language = t.title_language OR main.title_language IS NULL OR t.title_language IS NULL)
         JOIN series s ON s.series_id = CASE WHEN t.series_id > 0 THEN t.series_id ELSE main.series_id END
         WHERE pc.pub_id = %s AND t.title_ttype = 'EDITOR'
         ORDER BY t.title_id LIMIT 1
@@ -842,7 +891,7 @@ def series_parents(query: SeriesIds):
             for r in cur.fetchall():
                 found[r["series_id"]] = {
                     "id": r["series_id"],
-                    "name": r["series_title"],
+                    "name": series_name(r["series_title"]),
                     "parent_id": r["series_parent"] or None,
                     "parent_position": r["series_parent_position"],
                 }
@@ -860,22 +909,59 @@ def nested_series(cur, series_id: int) -> list[int]:
     return ids
 
 
+def filed_elsewhere(cur, series_ids: list[int]) -> list[dict]:
+    """The English books that belong in these series though ISFDB files
+    another record there: a translation's original (The Three-Body Problem),
+    a novella's text (All Systems Red). See TITLE_SERIES, add_novella_series."""
+    cur.execute(
+        """
+        SELECT t.title_id, t.title_title, main.title_seriesnum, t.title_copyright, t.title_ttype, t.title_parent, main.series_id, l.lang_code
+        FROM titles main
+        JOIN languages ml ON ml.lang_id = main.title_language AND ml.lang_code <> 'eng'
+        JOIN titles t ON t.title_parent = main.title_id
+        JOIN languages l ON l.lang_id = t.title_language AND l.lang_code = 'eng'
+        WHERE main.series_id IN %s AND t.title_ttype IN %s AND (t.series_id IS NULL OR t.series_id = 0)
+        """,
+        (series_ids, BOOK_TTYPES),
+    )
+    rows = list(cur.fetchall())
+    cur.execute(
+        """
+        SELECT DISTINCT cb.title_id, cb.title_title, story.title_seriesnum, cb.title_copyright, cb.title_ttype, cb.title_parent,
+               story.series_id, l.lang_code
+        FROM titles story
+        JOIN pub_content pc ON pc.title_id = story.title_id
+        JOIN pub_content held ON held.pub_id = pc.pub_id
+        JOIN titles cb ON cb.title_id = held.title_id AND cb.title_ttype = 'CHAPBOOK' AND cb.title_title = story.title_title
+        JOIN languages l ON l.lang_id = cb.title_language AND l.lang_code = 'eng'
+        WHERE story.series_id IN %s AND story.title_ttype = 'SHORTFICTION' AND (cb.series_id IS NULL OR cb.series_id = 0)
+        """,
+        (series_ids,),
+    )
+    return list({r["title_id"]: r for r in rows + list(cur.fetchall())}.values())
+
+
 @app.get("/series/{series_id}/volumes")
 def series_volumes(series_id: int, nested: bool = False):
     """A series' book-length titles in its order; with `nested`, those of
-    every series inside it too, each naming its own (`series_id`)."""
+    every series inside it too, each naming its own (`series_id`), and the
+    English books filed there through another record (filed_elsewhere)."""
     with db() as conn, conn.cursor() as cur:
+        series_ids = nested_series(cur, series_id) if nested else [series_id]
         cur.execute(
             """
-            SELECT t.title_id, t.title_title, t.title_seriesnum, t.title_copyright, t.title_ttype, t.series_id, l.lang_code
+            SELECT t.title_id, t.title_title, t.title_seriesnum, t.title_copyright, t.title_ttype, t.title_parent, t.series_id, l.lang_code
             FROM titles t
             LEFT JOIN languages l ON l.lang_id = t.title_language
             WHERE t.series_id IN %s AND t.title_ttype IN %s
             ORDER BY t.title_seriesnum IS NULL, t.title_seriesnum ASC, t.title_copyright ASC
             """,
-            (nested_series(cur, series_id) if nested else [series_id], BOOK_TTYPES),
+            (series_ids, BOOK_TTYPES),
         )
-        titles = cur.fetchall()
+        titles = list(cur.fetchall())
+        if nested:
+            titles += filed_elsewhere(cur, series_ids)
+            titles.sort(key=lambda t: (t["title_seriesnum"] is None, t["title_seriesnum"] or 0, str(t["title_copyright"] or "")))
         if not titles:
             raise HTTPException(status_code=404, detail="series not found or has no book-length volumes")
 
@@ -917,6 +1003,9 @@ def series_volumes(series_id: int, nested: bool = False):
             # NOVEL, OMNIBUS, …; and the series it's filed in itself.
             "type": t["title_ttype"],
             "series_id": t["series_id"],
+            # The title this is a variant or translation of: two translations
+            # of one book name the same.
+            "main_title_id": t["title_parent"] or None,
         } for t in titles]
 
 

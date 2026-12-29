@@ -135,7 +135,10 @@ Every printing result now also carries `pub_series`, `pub_series_num` and
 It also names the title's story series: `series` (The Snow Queen Cycle)
 beside `_isfdb_series_id` and `_isfdb_series_num` (empty / null when the
 title isn't in one). A variant title with no series of its own (a pen name, a
-retitling) gives its main title's, when that's in the same language.
+retitling) gives its main title's, a translation included, named in English where ISFDB
+has that (Remembrance of Earth's Past, not 三体系列 / Santi / …). A novella
+published as a book gives the novella's: ISFDB files the text
+(SHORTFICTION) in the series, not the book (CHAPBOOK).
 `_isfdb_author_ids` lists each of `authors`' ISFDB author ids, in the same
 order.
 
@@ -180,7 +183,10 @@ Each volume names its `type` (`NOVEL`, `OMNIBUS`, …) and the `series_id` it's
 filed in. `?nested=true` adds the volumes of every series inside this one, at
 any depth: ISFDB files a title in one series only, so Vorkosigan Universe
 (241) on its own is a few companions and omnibuses, and with `nested` is the
-whole saga. Positions are each volume's number in its own series.
+whole saga. It also adds the English books that are there through another
+record: a translation of a title in the series, and a novella's own book.
+`main_title_id` is the title a volume is a variant or translation of, or null.
+Positions are each volume's number in its own series.
 
 ### `POST /series/parents`
 
