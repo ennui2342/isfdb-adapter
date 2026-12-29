@@ -176,6 +176,30 @@ exist or has no book-length entries.
 [{"position": 1.0, "title": "Dune", "release_date": "1965", "cover_url": "https://...", "external_id": "2036"}]
 ```
 
+Each volume names its `type` (`NOVEL`, `OMNIBUS`, …) and the `series_id` it's
+filed in. `?nested=true` adds the volumes of every series inside this one, at
+any depth: ISFDB files a title in one series only, so Vorkosigan Universe
+(241) on its own is four companions and omnibuses, and with `nested` is the
+whole saga. Positions are each volume's number in its own series.
+
+### `POST /series/parents`
+
+```json
+{ "ids": [628, 7223] }
+```
+
+The given series and every series they sit inside, up to the top, each once:
+
+```json
+{ "series": [
+  { "id": 241, "name": "Vorkosigan Universe", "parent_id": null, "parent_position": null },
+  { "id": 628, "name": "Cordelia Vorkosigan", "parent_id": 241, "parent_position": null }
+] }
+```
+
+`parent_position` is the series' number within its parent, `null` when ISFDB
+doesn't give one. Ids it doesn't know are left out.
+
 ### `GET /magazines/search?q=&limit=20`
 
 Magazines and fanzines by name, exact names first, then the longest runs:
