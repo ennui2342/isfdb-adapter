@@ -14,7 +14,11 @@ RUN apt-get update && \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# pip goes once it has installed the libraries: nothing here uses it at run time,
+# and the libraries bundled inside it (msgpack, setuptools, urllib3) carry CVEs
+# that Dependabot can't fix, since they aren't in requirements.txt.
+RUN pip install --no-cache-dir -r requirements.txt && \
+    pip uninstall -y --root-user-action=ignore pip
 
 COPY adapter.py refresh.py ./
 
