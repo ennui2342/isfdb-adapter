@@ -179,7 +179,7 @@ exist or has no book-length entries.
 Each volume names its `type` (`NOVEL`, `OMNIBUS`, …) and the `series_id` it's
 filed in. `?nested=true` adds the volumes of every series inside this one, at
 any depth: ISFDB files a title in one series only, so Vorkosigan Universe
-(241) on its own is four companions and omnibuses, and with `nested` is the
+(241) on its own is a few companions and omnibuses, and with `nested` is the
 whole saga. Positions are each volume's number in its own series.
 
 ### `POST /series/parents`

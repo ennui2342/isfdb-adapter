@@ -831,8 +831,10 @@ def series_parents(query: SeriesIds):
         raise HTTPException(status_code=400, detail="ids needed")
     found: dict[int, dict] = {}
     wanted = set(query.ids)
+    asked: set[int] = set()
     with db() as conn, conn.cursor() as cur:
-        while wanted:  # one step up at a time; each series once, so a loop in the data ends
+        while wanted:  # one step up at a time; each id asked once, so a loop or a missing parent ends
+            asked |= wanted
             cur.execute(
                 "SELECT series_id, series_title, series_parent, series_parent_position FROM series WHERE series_id IN %s",
                 (sorted(wanted),),
@@ -844,7 +846,7 @@ def series_parents(query: SeriesIds):
                     "parent_id": r["series_parent"] or None,
                     "parent_position": r["series_parent_position"],
                 }
-            wanted = {s["parent_id"] for s in found.values() if s["parent_id"]} - set(found) - wanted
+            wanted = {s["parent_id"] for s in found.values() if s["parent_id"]} - asked
     return {"series": sorted(found.values(), key=lambda s: s["id"])}
 
 

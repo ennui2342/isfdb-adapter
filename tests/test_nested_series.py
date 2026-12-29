@@ -67,6 +67,11 @@ class NestedSeriesTest(unittest.TestCase):
         with self.assertRaises(HTTPException):
             adapter.series_volumes(900, nested=True)
 
+    def test_parents_missing_at_different_depths_end(self):
+        self.db.executescript("INSERT INTO series VALUES (800, 'A', 998, 1), (801, 'B', 802, 1), (802, 'C', 999, 1);")
+        found = adapter.series_parents(adapter.SeriesIds(ids=[800, 801]))["series"]
+        self.assertEqual([s["id"] for s in found], [800, 801, 802])
+
 
 if __name__ == "__main__":
     unittest.main()
